@@ -139,7 +139,66 @@ s, r = rpc("tools/call", {"name": "list_jobs", "arguments": {"type": "answer"}})
 jobs = json.loads(r["result"]["content"][0]["text"])["jobs"]
 check("list_jobs type=answer", jobs and all(j["type"] == "answer" for j in jobs) and jobs[0]["prompt"] == "slow and hard question")
 
-# 9. revoked/garbage token
+# 9. MCP 2026-07-28 (stateless, _meta + headers) and the Skills extension
+MV = "2026-07-28"
+def modern(method, params=None, i=100, headers=None, version=MV, name=None, caps=True):
+    meta = {"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"}}
+    if caps: meta["io.modelcontextprotocol/clientCapabilities"] = {}
+    p = dict(params or {}); p["_meta"] = meta
+    hh = dict(H); hh.update({"MCP-Protocol-Version": version, "Mcp-Method": method, "Accept": "application/json, text/event-stream"})
+    if name is not None: hh["Mcp-Name"] = name
+    hh.update(headers or {})
+    s, _, b = req("POST", "/mcp", {"jsonrpc": "2.0", "id": i, "method": method, "params": p}, hh)
+    return s, json.loads(b) if b else None
+
+s, r = modern("server/discover")
+res = r["result"]
+check("modern discover", s == 200 and res["resultType"] == "complete" and "2026-07-28" in res["supportedVersions"] and "2025-11-25" in res["supportedVersions"]
+      and "io.modelcontextprotocol/skills" in res["capabilities"]["extensions"] and res["ttlMs"] >= 0 and res["cacheScope"] in ("public", "private")
+      and res["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "gemini-media", json.dumps(res)[:300])
+s, r = modern("tools/list")
+check("modern tools/list", s == 200 and r["result"]["resultType"] == "complete" and "ask_gemini" in [t["name"] for t in r["result"]["tools"]] and "ttlMs" in r["result"])
+s, r = modern("tools/call", {"name": "list_jobs", "arguments": {"limit": 1}}, name="list_jobs")
+check("modern tools/call", s == 200 and r["result"]["resultType"] == "complete" and r["result"]["content"][0]["type"] == "text")
+s, r = modern("tools/call", {"name": "list_jobs", "arguments": {}}, name="other")
+check("modern Mcp-Name mismatch -> 400 -32020", s == 400 and r["error"]["code"] == -32020)
+s, r = modern("tools/list", headers={"Mcp-Method": "tools/call"})
+check("modern Mcp-Method mismatch -> 400 -32020", s == 400 and r["error"]["code"] == -32020)
+s, r = modern("tools/list", version="2099-01-01")
+check("unsupported version -> 400 -32022", s == 400 and r["error"]["code"] == -32022 and "2026-07-28" in r["error"]["data"]["supported"])
+s, r = modern("tools/list", caps=False)
+check("missing clientCapabilities -> 400 -32602", s == 400 and r["error"]["code"] == -32602)
+s, r = modern("nope/nothing")
+check("modern unknown method -> 404 -32601", s == 404 and r["error"]["code"] == -32601)
+
+s, r = modern("skills/list")
+sk = r["result"]["skills"]
+check("skills/list", s == 200 and r["result"]["resultType"] == "complete" and r["result"]["cacheScope"] in ("public", "private") and len(sk) >= 1, json.dumps(r)[:300])
+e = sk[0]
+check("skill entry shape", e["uri"].startswith("skill://") and e["uri"].endswith("/SKILL.md") and e["frontmatter"]["name"] and e["frontmatter"]["description"]
+      and any(x["uri"] == e["uri"] for x in e["resources"]))
+for f in e["resources"]:
+    s, r = modern("resources/read", {"uri": f["uri"]}, name=f["uri"])
+    c = r["result"]["contents"][0]
+    raw = c["text"].encode("latin-1") if "text" in c else base64.b64decode(c["blob"])
+    check("resources/read matches manifest " + f["uri"], s == 200 and c["uri"] == f["uri"] and len(raw) == f["size"]
+          and "sha256:" + hashlib.sha256(raw).hexdigest() == f["digest"] and r["result"]["resultType"] == "complete" and "ttlMs" in r["result"])
+s, r = modern("skills/get", {"uri": e["uri"]})
+check("skills/get", s == 200 and r["result"]["skill"] == e)
+s, r = modern("skills/get", {"uri": "skill://nope/SKILL.md"})
+check("skills/get unknown -> -32602", s == 400 and r["error"]["code"] == -32602)
+s, r = modern("resources/read", {"uri": "skill://" + e["frontmatter"]["name"] + "/../../server.mjs"}, name="skill://" + e["frontmatter"]["name"] + "/../../server.mjs")
+check("resources/read outside manifest refused", s == 400 and r["error"]["code"] == -32602)
+uri_b64 = "=?base64?" + base64.b64encode(e["uri"].encode()).decode() + "?="
+s, r = modern("resources/read", {"uri": e["uri"]}, name=uri_b64)
+check("Mcp-Name base64 sentinel accepted", s == 200)
+s, _, b = req("POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/whatever", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": MV}}},
+              dict(H, **{"MCP-Protocol-Version": MV, "Mcp-Method": "notifications/whatever"}))
+check("modern notification -> 202", s == 202)
+# legacy session still works after modern traffic
+s, r = rpc("tools/list"); check("legacy tools/list still works", s == 200 and "resultType" not in r["result"] and len(r["result"]["tools"]) == 7)
+
+# 10. revoked/garbage token
 s, _, _ = req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"authorization": "Bearer garbage"})
 check("garbage token 401", s == 401)
 s, _, _ = req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"authorization": "Bearer " + t["access_token"]})
