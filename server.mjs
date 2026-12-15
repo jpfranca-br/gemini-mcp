@@ -25,6 +25,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
 
 // ---------------------------------------------------------------- password hashing (also used by install.sh)
 
@@ -64,6 +65,8 @@ const MCP_URL = `${PUBLIC_URL}/mcp`;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const ADMIN_PASSWORD_HASH = process.env.ADMIN_PASSWORD_HASH;
 const IMAGE_WAIT_MS = Number(process.env.IMAGE_WAIT_MS || 55_000); // stay under Cloudflare's 100 s
+const FILE_RETENTION_DAYS = Number(process.env.FILE_RETENTION_DAYS || 0); // 0 = keep files forever
+const SKILLS_DIR = process.env.SKILLS_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), "skills");
 const ACCESS_TTL = 60 * 60 * 1000; // 1 h
 const REFRESH_TTL = 30 * 24 * 60 * 60 * 1000; // 30 days, rotated on use
 const ALLOWED_REDIRECTS = [
@@ -79,7 +82,19 @@ if (!GEMINI_API_KEY || !ADMIN_PASSWORD_HASH) {
 
 const GEMINI = process.env.GEMINI_BASE || "https://generativelanguage.googleapis.com/v1beta";
 const SERVER_INFO = { name: "gemini-media", version: "2.0.0" };
-const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]; // legacy: initialize handshake
+const MODERN = ["2026-07-28"]; // stateless: version and capabilities in every request's _meta
+const SKILLS_EXT = "io.modelcontextprotocol/skills";
+const K = {
+  version: "io.modelcontextprotocol/protocolVersion",
+  caps: "io.modelcontextprotocol/clientCapabilities",
+  serverInfo: "io.modelcontextprotocol/serverInfo",
+};
+const INSTRUCTIONS =
+  "Image and video generation via Google Gemini, plus ask_gemini for a second opinion in text. Images usually return inline; " +
+  "if generate_image or ask_gemini returns a job_id, call check_image / check_answer later. Videos are async: generate_video → " +
+  "wait → check_video. list_jobs finds lost job ids. Image inputs must be http(s) URLs that return the image itself; " +
+  "for a photo the user attached, use this server's imagens-para-o-gemini skill.";
 const MIME_EXT = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "video/mp4": "mp4" };
 const EXT_MIME = Object.fromEntries(Object.entries(MIME_EXT).map(([m, e]) => [e, m]));
 
@@ -889,6 +904,83 @@ ${error ? `<p class="err">${esc(error)}</p>` : ""}
   );
 }
 
+
+// ---------------------------------------------------------------- skills (Skills over MCP extension)
+// Each skills/<name>/ folder with a SKILL.md is served as a skill: skills/list and skills/get return the
+// frontmatter and a manifest (URI, SHA-256, size) of every file; the files are read with resources/read.
+
+let SKILLS = []; // [{ entry, files: Map<uri, { file, bytes }> }]
+
+function parseFrontmatter(text) {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
+  if (!m) return null;
+  const out = {};
+  for (const line of m[1].split(/\r?\n/)) {
+    const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    let v = kv[2].trim();
+    if (/^(["']).*\1$/.test(v)) v = v.slice(1, -1);
+    out[kv[1]] = v;
+  }
+  return out;
+}
+
+async function walk(dir, rel = "") {
+  const out = [];
+  for (const d of await fsp.readdir(path.join(dir, rel), { withFileTypes: true })) {
+    if (d.name.startsWith(".")) continue;
+    const r = rel ? `${rel}/${d.name}` : d.name;
+    if (d.isDirectory()) out.push(...(await walk(dir, r)));
+    else if (d.isFile()) out.push(r);
+  }
+  return out.sort();
+}
+
+async function loadSkills() {
+  const list = [];
+  const dirs = await fsp.readdir(SKILLS_DIR, { withFileTypes: true }).catch(() => []);
+  for (const d of dirs.filter((x) => x.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+    const root = path.join(SKILLS_DIR, d.name);
+    try {
+      const md = await fsp.readFile(path.join(root, "SKILL.md"), "utf8");
+      const fm = parseFrontmatter(md);
+      if (!fm?.name || !fm?.description || fm.name !== d.name) {
+        console.error(`skills: skipping ${d.name} (SKILL.md needs name = folder name, and a description)`);
+        continue;
+      }
+      const files = new Map();
+      const resources = [];
+      for (const rel of await walk(root)) {
+        const bytes = await fsp.readFile(path.join(root, rel));
+        const uri = `skill://${d.name}/${rel}`;
+        files.set(uri, { file: rel, bytes });
+        resources.push({ uri, digest: `sha256:${crypto.createHash("sha256").update(bytes).digest("hex")}`, size: bytes.length });
+      }
+      if (resources.length > 512) throw new Error("more than 512 files");
+      list.push({ entry: { uri: `skill://${d.name}/SKILL.md`, frontmatter: fm, resources }, files });
+    } catch (e) {
+      console.error(`skills: skipping ${d.name}: ${e.message}`);
+    }
+  }
+  SKILLS = list;
+  if (list.length) console.log(`skills: serving ${list.map((s) => s.entry.frontmatter.name).join(", ")}`);
+}
+
+const TEXT_EXT = { md: "text/markdown", txt: "text/plain", json: "application/json", yaml: "text/yaml", yml: "text/yaml",
+  csv: "text/csv", html: "text/html", js: "text/javascript", mjs: "text/javascript", py: "text/x-python", sh: "text/x-shellscript" };
+const BIN_EXT = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", svg: "image/svg+xml", pdf: "application/pdf" };
+
+function readSkillFile(uri) {
+  for (const s of SKILLS) {
+    const f = s.files.get(uri);
+    if (!f) continue;
+    const ext = f.file.split(".").pop().toLowerCase();
+    if (BIN_EXT[ext] && ext !== "svg") return { uri, mimeType: BIN_EXT[ext], blob: f.bytes.toString("base64") };
+    return { uri, mimeType: TEXT_EXT[ext] || BIN_EXT[ext] || "text/plain", text: f.bytes.toString("utf8") };
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- MCP / HTTP
 
 async function handleRpc(msg) {
@@ -903,9 +995,7 @@ async function handleRpc(msg) {
           protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
           capabilities: { tools: { listChanged: false } },
           serverInfo: SERVER_INFO,
-          instructions:
-            "Image and video generation via Google Gemini. Images usually return inline; if generate_image returns a job_id, " +
-            "call check_image later. Videos are async: generate_video → wait → check_video. list_jobs finds lost job ids.",
+          instructions: INSTRUCTIONS,
         };
         break;
       }
@@ -929,6 +1019,87 @@ async function handleRpc(msg) {
     return { jsonrpc: "2.0", id, result };
   } catch (e) {
     return { jsonrpc: "2.0", id, error: e.rpc || { code: -32603, message: e.message } };
+  }
+}
+
+
+// Revision 2026-07-28 ("modern"): stateless, every request carries its version and capabilities in _meta,
+// mirrored in HTTP headers. Returns { status, body } (body null for notifications).
+const CACHE = { ttlMs: 300_000, cacheScope: "public" };
+const decodeHeader = (v) => {
+  const m = /^=\?base64\?(.*)\?=$/.exec(v || "");
+  return m ? Buffer.from(m[1], "base64").toString("utf8") : v;
+};
+
+async function handleModern(msg, req) {
+  const { id, method, params } = msg || {};
+  const meta = params?._meta || {};
+  const fail = (status, code, message, data) => ({
+    status,
+    body: { jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data ? { data } : {}) } },
+  });
+  if (id === undefined || id === null) return { status: 202, body: null }; // notifications: nothing to do
+
+  const version = meta[K.version];
+  if (!MODERN.includes(version)) {
+    return fail(400, -32022, "Unsupported protocol version", { supported: [...MODERN, ...PROTOCOLS], requested: version });
+  }
+  if (!meta[K.caps] || typeof meta[K.caps] !== "object") {
+    return fail(400, -32602, `Missing ${K.caps} in params._meta`);
+  }
+  const h = req.headers;
+  if (h["mcp-protocol-version"] !== version) return fail(400, -32020, "Header mismatch: MCP-Protocol-Version");
+  if (h["mcp-method"] !== method) return fail(400, -32020, "Header mismatch: Mcp-Method");
+  const nameSource = { "tools/call": params?.name, "resources/read": params?.uri, "prompts/get": params?.name }[method];
+  if (nameSource !== undefined && decodeHeader(h["mcp-name"]) !== nameSource) {
+    return fail(400, -32020, "Header mismatch: Mcp-Name");
+  }
+
+  const ok = (result) => ({
+    status: 200,
+    body: { jsonrpc: "2.0", id, result: { resultType: "complete", ...result, _meta: { [K.serverInfo]: SERVER_INFO } } },
+  });
+  const skillByUri = (uri) => SKILLS.find((s) => s.entry.uri === uri);
+  try {
+    switch (method) {
+      case "server/discover":
+        return ok({
+          supportedVersions: [...MODERN, ...PROTOCOLS],
+          capabilities: { tools: {}, resources: {}, extensions: { [SKILLS_EXT]: {} } },
+          instructions: INSTRUCTIONS,
+          ...CACHE,
+        });
+      case "tools/list":
+        return ok({ tools: TOOLS, ...CACHE });
+      case "tools/call":
+        try {
+          return ok(await callTool(params?.name, params?.arguments || {}));
+        } catch (e) {
+          if (e.rpc) return fail(400, e.rpc.code, e.rpc.message);
+          return ok(toolError(`Error: ${e.message}`));
+        }
+      case "resources/list":
+        return ok({ resources: [], ...CACHE });
+      case "resources/templates/list":
+        return ok({ resourceTemplates: [], ...CACHE });
+      case "resources/read": {
+        const c = readSkillFile(params?.uri);
+        if (!c) return fail(400, -32602, `Unknown resource: ${params?.uri}`);
+        return ok({ contents: [c], ...CACHE });
+      }
+      case "skills/list":
+        return ok({ skills: SKILLS.map((s) => s.entry), ...CACHE });
+      case "skills/get": {
+        const s = skillByUri(params?.uri);
+        if (!s) return fail(400, -32602, `Unknown skill: ${params?.uri}`);
+        return ok({ skill: s.entry, ...CACHE });
+      }
+      default:
+        return fail(404, -32601, `Method not found: ${method}`);
+    }
+  } catch (e) {
+    console.error(e);
+    return fail(500, -32603, "Internal error");
   }
 }
 
@@ -1014,6 +1185,12 @@ const server = http.createServer(async (req, res) => {
       } catch {
         return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
       }
+      // Modern (2026-07-28) requests carry the protocol version in _meta and the MCP-Protocol-Version header.
+      const hv = req.headers["mcp-protocol-version"];
+      if (!Array.isArray(payload) && payload?.method !== "initialize" && (payload?.params?._meta?.[K.version] || hv >= "2026-07-28")) {
+        const { status, body } = await handleModern(payload, req);
+        return body ? send(res, status, body) : send(res, status, "");
+      }
       const batch = Array.isArray(payload);
       const replies = (await Promise.all((batch ? payload : [payload]).map(handleRpc))).filter(Boolean);
       if (!replies.length) return send(res, 202, "");
@@ -1032,6 +1209,7 @@ const server = http.createServer(async (req, res) => {
 await fsp.mkdir(FILES, { recursive: true });
 await fsp.mkdir(JOBS, { recursive: true });
 await loadDb();
+await loadSkills();
 for (const f of await fsp.readdir(JOBS)) {
   if (!f.endsWith(".json")) continue;
   try {
@@ -1048,6 +1226,41 @@ setInterval(() => {
   const now = Date.now();
   for (const [k, v] of codes) if (v.exp < now) codes.delete(k);
 }, 60_000).unref();
+
+// Optional retention: delete generated files and finished job records older than FILE_RETENTION_DAYS.
+async function cleanupOldFiles() {
+  if (!(FILE_RETENTION_DAYS > 0)) return;
+  const cutoff = Date.now() - FILE_RETENTION_DAYS * 86_400_000;
+  let files = 0;
+  let jobs = 0;
+  for (const name of await fsp.readdir(FILES)) {
+    const p = path.join(FILES, name);
+    try {
+      const st = await fsp.stat(p);
+      if (st.isFile() && st.mtimeMs < cutoff) {
+        await fsp.unlink(p);
+        files++;
+      }
+    } catch {}
+  }
+  for (const name of await fsp.readdir(JOBS)) {
+    if (!name.endsWith(".json")) continue;
+    const p = path.join(JOBS, name);
+    try {
+      const job = JSON.parse(await fsp.readFile(p, "utf8"));
+      const when = Date.parse(job.finished || job.created || "");
+      if (job.status !== "running" && when < cutoff) {
+        await fsp.unlink(p);
+        jobs++;
+      }
+    } catch {}
+  }
+  if (files || jobs) console.log(`cleanup: removed ${files} file(s) and ${jobs} job record(s) older than ${FILE_RETENTION_DAYS} days`);
+}
+if (FILE_RETENTION_DAYS > 0) {
+  cleanupOldFiles().catch((e) => console.error("cleanup failed:", e));
+  setInterval(() => cleanupOldFiles().catch((e) => console.error("cleanup failed:", e)), 6 * 3_600_000).unref();
+}
 
 server.requestTimeout = 10 * 60_000;
 server.listen(PORT, () => console.log(`gemini-mcp v2 on :${PORT} — ${MCP_URL}`));
