@@ -94,7 +94,7 @@ const INSTRUCTIONS =
   "Image and video generation via Google Gemini, plus ask_gemini for a second opinion in text. Images usually return inline; " +
   "if generate_image or ask_gemini returns a job_id, call check_image / check_answer later. Videos are async: generate_video → " +
   "wait → check_video. list_jobs finds lost job ids. Image inputs must be http(s) URLs that return the image itself; " +
-  "for a photo the user attached, use this server's imagens-para-o-gemini skill.";
+  "for a photo the user attached, use this server's photos-for-gemini skill.";
 const MIME_EXT = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "video/mp4": "mp4" };
 const EXT_MIME = Object.fromEntries(Object.entries(MIME_EXT).map(([m, e]) => [e, m]));
 

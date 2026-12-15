@@ -97,7 +97,7 @@ sequenceDiagram
 - **Videos:** these are always background jobs. `generate_video` returns a `job_id` immediately. The server calls Gemini, waits for the file to be processed, and streams the `.mp4` to disk. `check_video` returns the link once it's done.
 - **Job state** is saved as JSON in `/data/jobs/`. Jobs that were running when the server restarted are marked as failed, so you know to start them again.
 
-**Images from the chat.** Tools take reference images as `http(s)` URLs, and Claude can't hand an attached file to an MCP tool. The [`imagens-para-o-gemini`](#skills) skill, served by this server, bridges that through the user's Google Drive:
+**Images from the chat.** Tools take reference images as `http(s)` URLs, and Claude can't hand an attached file to an MCP tool. The [`photos-for-gemini`](#skills) skill, served by this server, bridges that through the user's Google Drive:
 
 ```mermaid
 sequenceDiagram
@@ -108,7 +108,7 @@ sequenceDiagram
     participant G as Gemini API
 
     U->>C: attaches a photo: "use this as reference"
-    C->>S: skills/list, resources/read (skill imagens-para-o-gemini)
+    C->>S: skills/list, resources/read (skill photos-for-gemini)
     C->>D: upload the photo to the shared folder (Google Drive connector)
     D-->>C: file id
     C->>S: generate_image(reference_images: [drive.google.com/uc?export=download&id=…])
@@ -242,7 +242,7 @@ Included skill:
 
 | Skill | What it does |
 | - | - |
-| `imagens-para-o-gemini` | Lets Claude send a photo the user attached in the chat to Gemini: it uploads it to a folder of the user's Google Drive shared by link (via the Google Drive connector), passes the direct link to the tool, then moves the file out of the shared folder and trashes it. The user's folder is asked once, never hard-coded. |
+| `photos-for-gemini` | Lets Claude send a photo the user attached in the chat to Gemini: it uploads it to a folder of the user's Google Drive shared by link (via the Google Drive connector), passes the direct link to the tool, then moves the file out of the shared folder and trashes it. The user's folder is asked once, never hard-coded. |
 
 Skills over MCP need MCP revision **2026-07-28**. The server is dual-era: requests that carry `io.modelcontextprotocol/protocolVersion` in `_meta` (plus the `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers) are served statelessly under 2026-07-28, with `server/discover`, `skills/list`, `skills/get` and `resources/read`; clients that open with `initialize` keep working under 2025-11-25 and earlier, without skills.
 
