@@ -128,7 +128,7 @@ sequenceDiagram
 
 | Tool | What it does | Main parameters |
 |---|---|---|
-| `generate_image` | Creates or edits an image. Returns it inline with a link, or a `job_id` if it takes longer than the wait limit. | `prompt`, `model`, `aspect_ratio`, `image_size`, `reference_images[]`, `previous_interaction_id` |
+| `generate_image` | Creates or edits an image. Returns it inline with a link, or a `job_id` if it takes longer than the wait limit. | `prompt`, `model`, `aspect_ratio`, `image_size`, `transparent_background`, `reference_images[]`, `previous_interaction_id` |
 | `check_image` | Fetches the result of a slow image job, inline. | `job_id` |
 | `generate_video` | Starts a video job with sound. Can turn an image into a video, or edit or extend a previous video. | `prompt`, `aspect_ratio` (16:9 / 9:16), `resolution` (360p / 720p / 1080p / 4k), `image_url`, `previous_interaction_id` |
 | `check_video` | Returns the job status, and the `.mp4` link once it's done. | `job_id` |
@@ -150,7 +150,8 @@ sequenceDiagram
 
 | Alias | Model ID | Notes |
 |---|---|---|
-| `nano-banana-2.1` *(default)* | `gemini-nano-banana-2.1` | Fast, good at rendering text in images |
+| `nano-banana-3` *(default)* | `gemini-nano-banana-3` | Newest (December 2026). Most precise edits, and the only one with `transparent_background`. Paid API keys only. |
+| `nano-banana-2.1` | `gemini-nano-banana-2.1` | Previous default. Fast, good at rendering text in images |
 | `nano-banana-pro` | `gemini-3-pro-image` | Best quality, slower. Supports 4K. |
 | `nano-banana-lite` | `gemini-3.1-flash-lite-image` | Cheapest. 1K only. |
 | *(video)* | `gemini-omni-1.1-flash` | Video with native audio. Supports image-to-video, editing and extending. |
@@ -225,6 +226,7 @@ Just ask in plain language:
 
 - *"Make a 16:9 image of a golden retriever with sunglasses on Ipanema beach at sunset."*
 - *"Now make it night time."* This refines the same image using `previous_interaction_id`.
+- *"Make a sticker of a capybara surfing, with a transparent background."* This uses Nano Banana 3's `transparent_background` and returns a PNG.
 - *"Use this photo as a reference: https://… and put me at a desk with a Matrix theme."*
 - *"Turn that image into a video with the waves moving and seagull sounds."*
 - *"Make a 9:16 1080p video of a drone shot over Rio at sunrise."*

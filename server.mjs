@@ -99,10 +99,12 @@ const MIME_EXT = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"
 const EXT_MIME = Object.fromEntries(Object.entries(MIME_EXT).map(([m, e]) => [e, m]));
 
 const IMAGE_MODELS = {
-  "nano-banana-2.1": "gemini-nano-banana-2.1", // default: fast, good typography
+  "nano-banana-3": "gemini-nano-banana-3", // default: newest, most precise edits, transparent backgrounds
+  "nano-banana-2.1": "gemini-nano-banana-2.1", // previous default: fast, good typography
   "nano-banana-pro": "gemini-3-pro-image", // best quality, slower, pricier
   "nano-banana-lite": "gemini-3.1-flash-lite-image", // cheapest, 1K only
 };
+const DEFAULT_IMAGE_MODEL = "nano-banana-3";
 const VIDEO_MODEL = "gemini-omni-1.1-flash";
 
 const TEXT_MODELS = {
@@ -129,13 +131,18 @@ const TOOLS = [
       type: "object",
       properties: {
         prompt: { type: "string", description: "What to create or how to change the reference images." },
-        model: { type: "string", enum: Object.keys(IMAGE_MODELS), default: "nano-banana-2.1" },
+        model: { type: "string", enum: Object.keys(IMAGE_MODELS), default: DEFAULT_IMAGE_MODEL },
         aspect_ratio: {
           type: "string",
           enum: ["1:1", "3:2", "2:3", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"],
           default: "1:1",
         },
         image_size: { type: "string", enum: ["1K", "2K", "4K"], default: "1K" },
+        transparent_background: {
+          type: "boolean",
+          default: false,
+          description: "Nano Banana 3 only: return a PNG with a transparent background (stickers, icons, logos).",
+        },
         reference_images: {
           type: "array",
           items: { type: "string" },
@@ -315,14 +322,19 @@ async function listJobs({ type = "all", limit = 10 }) {
 // ---------------------------------------------------------------- images
 
 async function generateImage(args) {
-  const model = IMAGE_MODELS[args.model || "nano-banana-2.1"];
+  const alias = args.model || DEFAULT_IMAGE_MODEL;
+  const model = IMAGE_MODELS[alias];
   if (!model) return toolError(`Unknown model ${args.model}`);
+  if (args.transparent_background && alias !== "nano-banana-3") {
+    return toolError("transparent_background needs model nano-banana-3");
+  }
 
   const { job, done } = startJob(
     "image",
     {
       prompt: args.prompt,
-      model: args.model || "nano-banana-2.1",
+      model: alias,
+      transparent_background: !!args.transparent_background,
       aspect_ratio: args.aspect_ratio || "1:1",
       image_size: args.image_size || "1K",
       reference_images: args.reference_images,
@@ -375,7 +387,13 @@ async function runImage(job) {
   }
   input.push({ type: "text", text: p.prompt });
 
-  const response_format = { type: "image", mime_type: "image/jpeg", aspect_ratio: p.aspect_ratio };
+  // JPEG keeps inline results small; transparency needs PNG (Gemini rejects image/jpeg with a transparent background).
+  const response_format = {
+    type: "image",
+    mime_type: p.transparent_background ? "image/png" : "image/jpeg",
+    aspect_ratio: p.aspect_ratio,
+  };
+  if (p.transparent_background) response_format.background = "transparent";
   if (p.model !== "nano-banana-lite") response_format.image_size = p.image_size;
 
   const body = { model, input, response_format };

@@ -102,6 +102,7 @@ time.sleep(4)
 s, r = rpc("tools/call", {"name": "check_image", "arguments": {"job_id": info["job_id"]}})
 c = r["result"]["content"]
 check("check_image returns inline image", len(c) == 2 and c[1]["type"] == "image" and c[1]["mimeType"] == "image/jpeg")
+check("default image model is Nano Banana 3", json.loads(c[0]["text"])["model"] == "gemini-nano-banana-3", c[0]["text"])
 link = json.loads(c[0]["text"])["links"][0]
 s, h, _ = req("GET", urllib.parse.urlparse(link).path)
 check("file served", s == 200 and (h.get("Content-Type") or h.get("content-type")) == "image/jpeg")
@@ -109,6 +110,10 @@ check("file served", s == 200 and (h.get("Content-Type") or h.get("content-type"
 s, r = rpc("tools/call", {"name": "list_jobs", "arguments": {}})
 jobs = json.loads(r["result"]["content"][0]["text"])["jobs"]
 check("list_jobs", jobs[0]["job_id"] == info["job_id"] and jobs[0]["status"] == "complete")
+s, r = rpc("tools/call", {"name": "generate_image", "arguments": {"prompt": "logo", "model": "nano-banana-2.1", "transparent_background": True}})
+check("transparent_background refused on other models", r["result"].get("isError") is True)
+s, r = rpc("tools/call", {"name": "generate_image", "arguments": {"prompt": "sticker", "transparent_background": True}})
+check("transparent_background accepted on Nano Banana 3", not r["result"].get("isError") and json.loads(r["result"]["content"][0]["text"])["model"] == "gemini-nano-banana-3", json.dumps(r)[:300])
 
 # 8. ask_gemini: quick answer, google search sources, follow-up, slow -> job_id -> check_answer
 s, r = rpc("tools/call", {"name": "ask_gemini", "arguments": {"question": "is this right?", "context": "2+2=5"}})
